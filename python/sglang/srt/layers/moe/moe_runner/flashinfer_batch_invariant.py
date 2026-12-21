@@ -495,36 +495,32 @@ class FlashInferBiLayerState:
             if self.mode in ("deepseek_fp8", "mxfp8"):
                 s1_src = layer.w13_weight_scale_inv.data
                 s2_src = layer.w2_weight_scale_inv.data
-                if not self._interleaved:
-                    view = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
-                        layer.w13_weight.data,
-                        s1_src.clone(memory_format=torch.contiguous_format),
-                        layer.w2_weight.data,
-                        s2_src.clone(memory_format=torch.contiguous_format),
-                        quant=fi_quant,
-                        activation=fi_act,
-                        inplace=True,
-                        gate_first=gated,
-                    )
-                    self._interleaved = gated
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_w13_sf", view["w1_sf"])
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_w2_sf", view["w2_sf"])
+                view = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+                    layer.w13_weight.data,
+                    s1_src.clone(memory_format=torch.contiguous_format),
+                    layer.w2_weight.data,
+                    s2_src.clone(memory_format=torch.contiguous_format),
+                    quant=fi_quant,
+                    activation=fi_act,
+                    inplace=not self._interleaved,
+                    gate_first=gated and not self._interleaved,
+                    prepared=self._interleaved,
+                )
+                self._interleaved = gated
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_w13_sf", view["w1_sf"])
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_w2_sf", view["w2_sf"])
                 return
 
             if self.mode in ("nvfp4_static", "nvfp4_per_token"):
                 num_experts = layer.w13_weight.shape[0]
                 s2_param = layer.w13_weight_scale_2.data.to(torch.float32)
+                ratios: Optional[torch.Tensor] = None
                 if s2_param.dim() == 2 and s2_param.shape[1] >= 2:
-                    g1_gate = s2_param[:, 0]
-                    g1_up = s2_param[:, 1]
-                    if not torch.equal(g1_gate, g1_up) and not self._interleaved:
-                        shared = torch.maximum(g1_gate, g1_up)
+                    g1_gate, g1_up = s2_param[:, 0], s2_param[:, 1]
+                    shared = torch.maximum(g1_gate, g1_up)
+                    if not torch.equal(g1_gate, g1_up):
                         ratios = torch.stack([g1_gate, g1_up], dim=1) / shared[:, None]
-                        bs = layer.w13_weight_scale.data.unflatten(1, (2, -1))
-                        bs.copy_(bs.float().mul_(ratios[:, :, None, None]))
-                        g1_vec = shared.contiguous()
-                    else:
-                        g1_vec = torch.maximum(g1_gate, g1_up).contiguous()
+                    g1_vec = shared.contiguous()
                 else:
                     g1_vec = s2_param.reshape(-1).expand(num_experts).contiguous()
                 g2_vec = (
@@ -549,73 +545,82 @@ class FlashInferBiLayerState:
                     _upsert_nonpersistent_buffer(
                         layer, "_fi_bi_a2_gscale", inter_scales
                     )
-                if not self._interleaved:
-                    view = BatchInvariantFp4Config.prepare_quantized_weights(
-                        layer.w13_weight.data.view(torch.uint8),
-                        layer.w13_weight_scale.data,
-                        layer.w2_weight.data.view(torch.uint8),
-                        layer.w2_weight_scale.data,
-                        quant=fi_quant,
-                        w1_global_scale=g1_vec,
-                        w2_global_scale=g2_vec,
-                        intermediate=inter,
-                        intermediate_scales=inter_scales,
-                        activation=fi_act,
-                        inplace=True,
-                        gate_first=gated,
+                s1_src = layer.w13_weight_scale.data
+                if ratios is not None:
+                    s1_src = (
+                        s1_src.unflatten(1, (2, -1))
+                        .float()
+                        .mul_(ratios[:, :, None, None])
+                        .to(s1_src.dtype)
+                        .flatten(1, 2)
                     )
-                    self._interleaved = gated
-                    _upsert_nonpersistent_buffer(
-                        layer, "_fi_bi_w13_sf", view["gemm1_weights_scale"]
-                    )
-                    _upsert_nonpersistent_buffer(
-                        layer, "_fi_bi_w2_sf", view["gemm2_weights_scale"]
-                    )
+                view = BatchInvariantFp4Config.prepare_quantized_weights(
+                    layer.w13_weight.data.view(torch.uint8),
+                    s1_src,
+                    layer.w2_weight.data.view(torch.uint8),
+                    layer.w2_weight_scale.data,
+                    quant=fi_quant,
+                    w1_global_scale=g1_vec,
+                    w2_global_scale=g2_vec,
+                    intermediate=inter,
+                    intermediate_scales=inter_scales,
+                    activation=fi_act,
+                    inplace=not self._interleaved,
+                    gate_first=gated and not self._interleaved,
+                    prepared=self._interleaved,
+                )
+                self._interleaved = gated
+                _upsert_nonpersistent_buffer(
+                    layer, "_fi_bi_w13_sf", view["gemm1_weights_scale"]
+                )
+                _upsert_nonpersistent_buffer(
+                    layer, "_fi_bi_w2_sf", view["gemm2_weights_scale"]
+                )
                 _upsert_nonpersistent_buffer(layer, "_fi_bi_g1", g1_vec)
                 _upsert_nonpersistent_buffer(layer, "_fi_bi_g2", g2_vec)
                 return
 
-            assert self.mode in ("w4a16", "mxfp4_mxfp8", "mxfp4")
-            if not self._interleaved:
-                w13_u8 = layer.w13_weight.data.view(torch.uint8)
-                s1_u8 = layer.w13_weight_scale.data.view(torch.uint8)
-                if gated and gate_up_interleaved:
+            assert self.mode in ("w4a16", "mxfp4_mxfp8", "mxfp4"), self.mode
+            w13_u8 = layer.w13_weight.data.view(torch.uint8)
+            s1_u8 = layer.w13_weight_scale.data.view(torch.uint8)
+            if gated and gate_up_interleaved:
+                if not self._interleaved:
                     w13_u8.copy_(torch.cat([w13_u8[:, 0::2], w13_u8[:, 1::2]], dim=1))
-                    s1_src = torch.cat(
-                        [s1_u8[:, 0::2], s1_u8[:, 1::2]], dim=1
-                    ).contiguous()
-                else:
-                    s1_src = s1_u8.clone(memory_format=torch.contiguous_format)
-                if self.mode == "w4a16":
-                    view = BatchInvariantW4A16Config.prepare_quantized_weights(
-                        w13_u8,
-                        s1_src,
-                        layer.w2_weight.data.view(torch.uint8),
-                        layer.w2_weight_scale.data.view(torch.uint8),
-                        activation=fi_act,
-                        inplace=True,
-                        gate_first=gated,
-                    )
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_w13_sf", view["s1t"])
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_w2_sf", view["s2t"])
-                else:
-                    view = BatchInvariantFp4Config.prepare_quantized_weights(
-                        w13_u8,
-                        s1_src,
-                        layer.w2_weight.data.view(torch.uint8),
-                        layer.w2_weight_scale.data.view(torch.uint8),
-                        quant=fi_quant,
-                        activation=fi_act,
-                        inplace=True,
-                        gate_first=gated,
-                    )
-                    _upsert_nonpersistent_buffer(
-                        layer, "_fi_bi_w13_sf", view["gemm1_weights_scale"]
-                    )
-                    _upsert_nonpersistent_buffer(
-                        layer, "_fi_bi_w2_sf", view["gemm2_weights_scale"]
-                    )
-                self._interleaved = True
+                s1_src = torch.cat([s1_u8[:, 0::2], s1_u8[:, 1::2]], dim=1).contiguous()
+            else:
+                s1_src = s1_u8.clone(memory_format=torch.contiguous_format)
+            if self.mode == "w4a16":
+                view = BatchInvariantW4A16Config.prepare_quantized_weights(
+                    w13_u8,
+                    s1_src,
+                    layer.w2_weight.data.view(torch.uint8),
+                    layer.w2_weight_scale.data.view(torch.uint8),
+                    activation=fi_act,
+                    inplace=not self._interleaved,
+                    gate_first=gated and not self._interleaved,
+                    prepared=self._interleaved,
+                )
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_w13_sf", view["s1t"])
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_w2_sf", view["s2t"])
+            else:
+                view = BatchInvariantFp4Config.prepare_quantized_weights(
+                    w13_u8,
+                    s1_src,
+                    layer.w2_weight.data.view(torch.uint8),
+                    layer.w2_weight_scale.data.view(torch.uint8),
+                    quant=fi_quant,
+                    activation=fi_act,
+                    inplace=not self._interleaved,
+                    gate_first=gated and not self._interleaved,
+                    prepared=self._interleaved,
+                )
+                _upsert_nonpersistent_buffer(
+                    layer, "_fi_bi_w13_sf", view["gemm1_weights_scale"]
+                )
+                _upsert_nonpersistent_buffer(
+                    layer, "_fi_bi_w2_sf", view["gemm2_weights_scale"]
+                )
+            self._interleaved = gated
 
     def restore_before_loading(
         self,
@@ -741,6 +746,7 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
             None if quant_info.m_inter is None else quant_info.m_inter.data_ptr(),
             None if quant_info.g1_alpha is None else quant_info.g1_alpha.data_ptr(),
             None if quant_info.g2_alpha is None else quant_info.g2_alpha.data_ptr(),
+            None if quant_info.a2_scale is None else quant_info.a2_scale.data_ptr(),
             None if quant_info.a2_gscale is None else quant_info.a2_gscale.data_ptr(),
         )
         if ptrs == self._weights_key:
