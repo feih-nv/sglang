@@ -918,6 +918,17 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
                         activation_scheme="dynamic",
                     ),
                 ).cuda()
+            with self.assertRaisesRegex(ValueError, "requires bfloat16"):
+                FusedMoE(
+                    num_experts=e,
+                    top_k=topk,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    layer_id=0,
+                    params_dtype=torch.float16,
+                    quant_config=Mxfp4Config(),
+                    with_bias=False,
+                ).cuda()
 
         # 3. Auto-selected fallbacks:
         #    - online dynamic FP8 falls back to Triton cleanly;
@@ -1050,6 +1061,26 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
             cfg_nv,
         ).hidden_states
         self.assertTrue(torch.equal(out_first, out_second))
+
+        w13_interleaved_snap = nv_holder.w13_weight.clone()
+        for non_w13 in (nv_holder.w2_weight, nv_holder.w13_weight_scale):
+            nv_state.maybe_restore_for_param_load(nv_holder, non_w13, cfg_nv)
+            self.assertTrue(torch.equal(nv_holder.w13_weight, w13_interleaved_snap))
+            with self.assertRaisesRegex(RuntimeError, "process_weights_after_loading"):
+                nv_state.build_quant_info(nv_holder)
+            nv_state.prepare_after_loading(nv_holder, cfg_nv)
+            self.assertTrue(
+                torch.equal(
+                    nv_core.run_from_dispatch(
+                        StandardDispatchOutput(
+                            x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+                        ),
+                        nv_state.build_quant_info(nv_holder),
+                        cfg_nv,
+                    ).hidden_states,
+                    out_first,
+                )
+            )
 
 
 if __name__ == "__main__":

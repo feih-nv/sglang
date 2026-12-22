@@ -345,8 +345,8 @@ def flashinfer_bi_layer_unsupported_reason(
     if not flashinfer_bi_supported(dev_idx, "moe_bf16"):
         return "device compute capability is not supported by FlashInfer BI MoE"
 
-    if mode == "bf16" and moe_runner_config.params_dtype != torch.bfloat16:
-        return f"requires bfloat16 weights, got {moe_runner_config.params_dtype}"
+    if moe_runner_config.params_dtype != torch.bfloat16:
+        return f"requires bfloat16 activations, got {moe_runner_config.params_dtype}"
     if mode == "deepseek_fp8" and weight_block_size not in (None, [128, 128]):
         return (
             "DeepSeekFp8 batch-invariant MoE requires weight_block_size=[128, 128], "
@@ -435,6 +435,7 @@ class FlashInferBiLayerState:
     def __init__(self, mode: str) -> None:
         self.mode = mode
         self._interleaved = False
+        self._pending_post_load = False
         self._lock = threading.Lock()
 
     def prepare_after_loading(
@@ -456,6 +457,7 @@ class FlashInferBiLayerState:
         gated = runner_config.is_gated
 
         with self._lock:
+            self._pending_post_load = False
             if self.mode == "bf16":
                 if gated and not self._interleaved:
                     interleave_w13_gate_up_inplace(layer.w13_weight.data)
@@ -658,16 +660,26 @@ class FlashInferBiLayerState:
         *,
         gate_up_interleaved: bool = False,
     ) -> None:
-        if param is layer.w13_weight or (
-            "_parameters" in layer.__dict__ and param in layer._parameters.values()
-        ):
+        if param is layer.w13_weight:
             self.restore_before_loading(
                 layer, runner_config, gate_up_interleaved=gate_up_interleaved
             )
+            with self._lock:
+                self._pending_post_load = True
+        elif "_parameters" in layer.__dict__ and any(
+            param is p for p in layer._parameters.values()
+        ):
+            with self._lock:
+                self._pending_post_load = True
 
     def build_quant_info(
         self, layer: torch.nn.Module
     ) -> FlashInferBatchInvariantMoeQuantInfo:
+        if self._pending_post_load:
+            raise RuntimeError(
+                "FlashInfer batch-invariant MoE weights were modified without "
+                "calling process_weights_after_loading()"
+            )
         bufs = layer._buffers
         return FlashInferBatchInvariantMoeQuantInfo(
             w13_weight=layer.w13_weight,
